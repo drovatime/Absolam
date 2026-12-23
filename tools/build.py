@@ -602,6 +602,10 @@ def main():
             if ok(x) and w in moby.get(x, ()):
                 n = len(core[w] & moby[x])
                 if n >= 2: score[w][x] += min(1.5 + .3 * n, 3)
+    # Old thesauruses file insults under the names of peoples, so those names get no suggestions,
+    # and slurs are neither suggested nor answered. They can still be looked up when reading.
+    barred |= {'gook', 'polack', 'comanches', 'pygmy', 'spastic', 'negro', 'mulatto', 'jewess', 'redskin', 'squaw', 'injun'}
+    peoples = set('arab turk turkish moor irish irishman welsh scot scotch english englishman french frenchman german dutch dutchman spanish spaniard mexican italian greek russian chinese chinaman japanese asian oriental hebrew israeli israelite jew jewish indian african american aborigine aboriginal eskimo gypsy tartar mongol hindu muslim mohammedan persian egyptian ethiopian apache cherokee caucasian homosexual lesbian transgender cripple crippled negro mulatto jewess nigger faggot fag dyke redskin squaw injun half-breed half-caste mixed-blood gook polack spastic'.split())
     stem = lambda w: re.sub(r'(ness|ing|ed|ly|es|s|y|e)$', '', w)
     writer = {}
     for m, c in score.items():
@@ -612,7 +616,68 @@ def main():
             rows.append((sc * (1 + .12 * (3 - min(z(w), 3))), w))
         rows.sort(key=lambda r: (-r[0], r[1]))
         rows = [row(w, m) for _, w in rows[:24]]
+        if m in peoples: continue
         if len(rows) > 1 or z(m) >= 3.5: writer[m] = rows
+
+    # --- everyday thesaurus: ordinary synonyms by part of speech, for Carver's Absolam mode.
+    # Kept out of docs/, since this app offers only the stranger words.
+    crude = {w for w, ids in order.items() for i in ids[:1] if re.search(r'obscene|vulgar|slang for|offensive', syn[i]['d'], re.I)}
+    crude |= {'homo', 'prick', 'bitch', 'dick', 'kike', 'yid', 'chink', 'nip', 'wop', 'dago', 'spic', 'greaser', 'fag', 'faggot', 'dyke', 'queer', 'fairy', 'pansy', 'coon', 'spade', 'wasp', 'spook', 'cracker', 'retard', 'retarded', 'cripple', 'spastic', 'moron', 'mongoloid', 'savage', 'squaw', 'gypsy', 'gyp', 'jew', 'negro', 'pygmy', 'redskin', 'injun', 'oriental', 'eff', 'hump', 'screw', 'holocaust', 'cunt', 'twat', 'pussy', 'whore', 'slut'}
+    lemma = {w: {i[0] for i in ids} for w, ids in order.items() if re.fullmatch(r"[a-z][a-z-]{1,}", w) and any(x.islower() for i in ids for x in syn[i]['words'] if key(x) == w)}
+    FUNCTION = set('be have do will shall may can must not a an the and or but if of to in on at by for from with as so no it he she we you i me my one two three four five six seven eight nine ten'.split())
+    compared = lambda x, p: p == 'a' and any(x.endswith(e) and 'a' in lemma.get(b, ()) for e in ('er', 'est') for b in (x[:-len(e)], x[:-len(e)] + 'e'))
+    usual = lambda x, p: p in lemma.get(x, ()) and z(x) > 2.7 and len(x) > 1 and '-' not in x and not compared(x, p) and x not in barred and x not in crude and x not in FUNCTION
+    near = collections.defaultdict(lambda: collections.defaultdict(float))
+    heart, first = {}, {}
+    for w, kinds in lemma.items():
+        if z(w) < 2.0 or w in FUNCTION or w in peoples: continue
+        for p in kinds:
+            if p == 'n' and w in ('black', 'white', 'coloured', 'colored', 'brown', 'yellow', 'red'): continue   # as nouns, only slurs
+            ids, c, main = [i for i in order[w] if i[0] == p and not re.search(r'sexual|obscene|vulgar|offensive', syn[i]['d'], re.I)], set(), set()
+            for n, i in enumerate(ids[:8]):
+                wt = 5 / (1 + .6 * n)
+                for x in map(key, syn[i]['words']):
+                    c.add(x)
+                    if n == 0: main.add(x)
+                    if usual(x, p): near[w, p][x] += wt
+                for sym, o, _ in syn[i]['ptr']:
+                    if o not in syn or sym not in ('&', '@', '~') or n > 3: continue
+                    for x in map(key, syn[o]['words']):
+                        if sym == '&' or n == 0: c.add(x)
+                        if n == 0: main.add(x)
+                        if usual(x, p): near[w, p][x] += wt * {'&': .4, '@': .3, '~': .15}[sym]
+            heart[w, p] = c - {w}
+            first[w, p] = main - {w}
+    letter = {'noun': 'n', 'verb': 'v', 'adjective': 'a', 'adverb': 'r'}
+    for num, pos, groups in heads:
+        p, pair = letter[pos], collections.defaultdict(float)
+        for g in groups:
+            for w in g:
+                if (w, p) not in heart: continue
+                for x in g:
+                    if usual(x, p): pair[w, x] = max(pair[w, x], 2.2 / max(1, len(g) / 8))
+                for other in groups:
+                    if other is not g and heart[w, p] & set(other):
+                        for x in other:
+                            if usual(x, p): pair[w, x] = max(pair[w, x], .8)
+        for (w, x), v in pair.items(): near[w, p][x] += v
+    # Moby mixes every sense together, so a word counts by how much of the main meaning it shares:
+    # "unhappy" keeps company with most words for "sad", "horse" with none.
+    for (w, p), c in heart.items():
+        pool = moby.get(w, ())
+        main = {m for m in first[w, p] if m in pool}
+        for x in pool:
+            if usual(x, p) and w in moby.get(x, ()):
+                n, m = len(c & moby[x]), len(main & moby[x])
+                share = m / max(4, len(main))
+                v = min(.6 + .2 * n, 1.5) if n >= 2 else 0
+                if m >= 2: v += 2.5 * share
+                near[w, p][x] += v
+    everyday = {}
+    for (w, p), c in near.items():
+        top = sorted((-v * (1 + .15 * (z(x) - 3)), x) for x, v in c.items() if v >= 1.6 and x != w and stem(x) != stem(w))[:26]
+        if top: everyday.setdefault(w, {})[p] = ' '.join(x for _, x in top)
+    dump(CACHE / 'everyday.json', everyday)
 
     # --- shelves
     def by_author(names, top=2.6, cap=500):
