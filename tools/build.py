@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""Builds docs/data from public dictionaries plus data/glossary.tsv.
+
+    pip install wordfreq
+    python3 tools/build.py
+
+Sources are fetched from npm into .cache/ the first time.
+Output: docs/data/{index,shelves}.json, d/NNN.json (entries), w/NNN.json (writer).
+"""
+import collections, hashlib, json, multiprocessing, pathlib, re, shutil, subprocess
+from wordfreq import zipf_frequency
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CACHE, OUT = ROOT / '.cache', ROOT / 'docs' / 'data'
+PKGS = {'websters-english-dictionary': '2.0.0', 'wordnet-db': '3.1.14', 'moby': '1.1.2'}
+
+
+def fetch():
+    for name, ver in PKGS.items():
+        d = CACHE / name
+        if (d / 'package').exists():
+            continue
+        d.mkdir(parents=True, exist_ok=True)
+        subprocess.run(['npm', 'pack', f'{name}@{ver}', '--silent'], cwd=d, check=True, stdout=subprocess.DEVNULL)
+        tgz = next(d.glob('*.tgz'))
+        subprocess.run(['tar', 'xzf', tgz.name], cwd=d, check=True)
+        tgz.unlink()
+
+
+_z = {}
+def z(w):
+    if w not in _z:
+        _z[w] = zipf_frequency(w, 'en')
+    return _z[w]
+
+
+def key(s):
+    return re.sub(r'\s+', ' ', s.replace('_', ' ').replace('’', "'").strip().lower())
+
+
+# ---------------------------------------------------------------- WordNet
+POS = {'n': 'noun', 'v': 'verb', 'a': 'adjective', 's': 'adjective', 'r': 'adverb'}
+
+def wordnet():
+    base = CACHE / 'wordnet-db/package/dict'
+    syn = {}
+    for f, p in (('noun', 'n'), ('verb', 'v'), ('adj', 'a'), ('adv', 'r')):
+        for line in open(base / f'data.{f}', encoding='utf-8'):
+            if line.startswith(' '):
+                continue
+            head, gloss = line.rstrip('\n').split(' | ', 1)
+            t = head.split()
+            n = int(t[3], 16)
+            raw = [re.sub(r'\((a|p|ip)\)$', '', t[4 + 2 * i]) for i in range(n)]
+            k = 4 + 2 * n
+            ptr = []
+            for i in range(int(t[k])):
+                sym, off, pp, st = t[k + 1 + 4 * i: k + 5 + 4 * i]
+                ptr.append((sym, pp.replace('s', 'a') + off, st))
+            cut = gloss.find('; "')
+            d, ex = (gloss[:cut], re.findall(r'"([^"]+)"', gloss[cut:])) if cut > 0 else (gloss, [])
+            syn[p + t[0]] = dict(pos=POS[t[2]], words=[w.replace('_', ' ') for w in raw], d=d.strip(), ex=ex[:1], ptr=ptr)
+    order = collections.defaultdict(list)          # word -> synset ids, commonest first
+    for f, p in (('noun', 'n'), ('verb', 'v'), ('adj', 'a'), ('adv', 'r')):
+        for line in open(base / f'index.{f}', encoding='utf-8'):
+            if line.startswith(' '):
+                continue
+            t = line.split()
+            order[key(t[0])] += [p + o for o in t[-int(t[2]):]]
+    return syn, order
+
+
+# ---------------------------------------------------------------- Webster 1913
+AUTHORS = {
+    'Shak': 'Shakespeare', 'Milton': 'Milton', 'Dryden': 'Dryden', 'Chaucer': 'Chaucer', 'Spenser': 'Spenser',
+    'Pope': 'Pope', 'Bacon': 'Bacon', 'Addison': 'Addison', 'Macaulay': 'Macaulay', 'Tennyson': 'Tennyson',
+    'Sir W. Scott': 'Walter Scott', 'South': 'South', 'Swift': 'Swift', 'Locke': 'Locke', 'Burke': 'Burke',
+    'Jer. Taylor': 'Jeremy Taylor', 'Cowper': 'Cowper', 'Blackstone': 'Blackstone', 'Sir T. Browne': 'Thomas Browne',
+    'Fuller': 'Fuller', 'Johnson': 'Johnson', 'Coleridge': 'Coleridge', 'B. Jonson': 'Ben Jonson', 'Gray': 'Gray',
+    'Hooker': 'Hooker', 'Longfellow': 'Longfellow', 'Boyle': 'Boyle', 'Byron': 'Byron', 'Prior': 'Prior',
+    'De Quincey': 'De Quincey', 'Arbuthnot': 'Arbuthnot', 'Bp. Hall': 'Bishop Hall', 'Beau. & Fl': 'Beaumont & Fletcher',
+    'Thackeray': 'Thackeray', 'Goldsmith': 'Goldsmith', 'Wordsworth': 'Wordsworth', 'Holland': 'Holland',
+    'I. Taylor': 'Isaac Taylor', 'Chapman': 'Chapman', 'Sir P. Sidney': 'Philip Sidney', 'Hawthorne': 'Hawthorne',
+    'Carlyle': 'Carlyle', 'Clarendon': 'Clarendon', 'Evelyn': 'Evelyn', 'I. Watts': 'Isaac Watts',
+    'W. Irving': 'Washington Irving', 'Prescott': 'Prescott', 'Dr. H. More': 'Henry More', 'Dickens': 'Dickens',
+    'Thomson': 'Thomson', 'Barrow': 'Barrow', 'Mrs. Browning': 'Elizabeth Barrett Browning', 'Atterbury': 'Atterbury',
+    'Young': 'Young', 'Tillotson': 'Tillotson', 'Drayton': 'Drayton', 'Emerson': 'Emerson', 'Lowell': 'Lowell',
+    'Glanvill': 'Glanvill', 'Keble': 'Keble', 'M. Arnold': 'Matthew Arnold', 'Hudibras': 'Hudibras', 'Fairfax': 'Fairfax',
+    'Gay': 'Gay', 'Waller': 'Waller', 'Southey': 'Southey', 'Motley': 'Motley', 'Herbert': 'Herbert', 'Denham': 'Denham',
+    'Sir W. Raleigh': 'Walter Raleigh', 'Landor': 'Landor', 'G. Eliot': 'George Eliot', 'C. Kingsley': 'Kingsley',
+    'Piers Plowman': 'Piers Plowman', 'Burton': 'Burton', 'Donne': 'Donne', 'Massinger': 'Massinger', 'Daniel': 'Daniel',
+    'R. Browning': 'Robert Browning', 'Browning': 'Robert Browning', 'Marston': 'Marston', 'Keats': 'Keats', 'Shelley': 'Shelley',
+    'Burns': 'Burns', 'Moore': 'Moore', 'Campbell': 'Campbell', 'Hood': 'Hood', 'Rogers': 'Rogers', 'Lamb': 'Lamb',
+    'Marlowe': 'Marlowe', 'Collins': 'Collins', 'Bryant': 'Bryant', 'Whittier': 'Whittier', 'Poe': 'Poe', 'Cooper': 'Cooper',
+    'Bunyan': 'Bunyan', 'Tyndale': 'Tyndale', 'Latimer': 'Latimer', 'Gower': 'Gower', 'Wyclif': 'Wyclif', 'Defoe': 'Defoe',
+    'De Foe': 'Defoe', 'Sterne': 'Sterne', 'Blake': 'Blake', 'Lover': 'Lover', 'Trench': 'Trench', 'Hallam': 'Hallam',
+    'Sir T. Elyot': 'Thomas Elyot', 'Sir T. More': 'Thomas More', 'Dyer': 'Dyer', 'Akenside': 'Akenside', 'Otway': 'Otway',
+}
+BOOKS = ('Gen Ex Lev Num Deut Josh Judg Ruth Sam Kings Chron Ezra Neh Esther Job Ps Prov Eccl Cant Isa Jer Lam Ezek Dan '
+         'Hos Joel Amos Mic Hab Zech Mal Matt Mark Luke John Acts Rom Cor Gal Eph Phil Col Thess Tim Heb James Pet Rev').split()
+CITE = re.compile(r'(?<=[a-z.,!?;:")\]\'] )(?:(' + '|'.join(re.escape(a) for a in sorted(AUTHORS, key=len, reverse=True)) +
+                  r')\.(?= |$)|(?:(?:[12] )?(?:' + '|'.join(BOOKS) + r')\. [ivxlc]+\. \d+(?:, \d+)*\.))')
+TAGS = [('obsolete', r'Obs'), ('archaic', r'Archaic'), ('poetic', r'Poet'), ('rare', r'\bR\b|Rare'),
+        ('dialect', r'Scot|Prov|Dial|Local|Southern U|Western U|Southwestern'), ('colloquial', r'Colloq|Low|Slang|Cant')]
+ABBR = re.compile(r'(?:\b(?:[A-Z]|esp|etc|i\. ?e|e\. ?g|viz|cf|specif|usually|Mr|Mrs|St|Dr|Sir|Eng|Fr|L|Gr|pl|imp|p|obs|n|a|v|See|Cf|vs|approx|Illust|No|fig))\.$')
+
+
+def first_sentence(t):
+    """End index of the definition proper: where a new capitalised sentence starts."""
+    for m in re.finditer(r'[.!?]["\')]?(?= +["\'(]?(?:[A-Z]|--|\. \. \.))|\](?= +[A-Z"])', t):
+        before = t[:m.start() + 1]
+        if before.count('[') > before.count(']') or before.count('(') > before.count(')'): continue
+        if t[m.start()] != ']' and ABBR.search(t[:m.start() + 1]):
+            continue
+        rest = t[m.end():].lstrip()
+        if rest.startswith('['):
+            continue
+        if re.match(r'(Hence|Specifically|Also|Especially|Called|In [a-z ]+,|Now |Formerly|Used)', rest):
+            continue
+        return m.end()
+    return len(t)
+
+
+def parse_sense(t):
+    t = re.sub(r'\s+', ' ', t).strip()
+    # A usage note, synonym list or run of sub-entries closes the sense
+    extra = ''
+    m = re.search(r' (?=(?:Note:|Syn\. --|-- [A-Z][a-z]+["*]))', t)
+    if m:
+        extra, t = t[m.end():], t[:m.start()]
+    cut = first_sentence(t)
+    d, rest = t[:cut].strip(), t[cut:].strip()
+    quotes, pos = [], 0
+    for m in CITE.finditer(rest):
+        q = rest[pos:m.start()].strip(' -')
+        who = AUTHORS[m[1]] if m[1] else m[0].rstrip('.')
+        pos = m.end()
+        if re.search(r'\b[A-Z]\.$', q): continue   # "H. Coleridge." is not Coleridge
+        # an authority not in our list may sit between two quotations: keep the later one
+        q = re.split(r'(?<=[.!?"]) (?:[A-Z]\. )*[A-Z][a-z]+\. (?=[A-Z"])', q)[-1]
+        q = re.sub(r'^(?:(?:[A-Z][a-z]*\. ){1,3})(?=[A-Z"])', '', q).strip(' "')
+        if 12 < len(q) < 320 and '[' not in q[:1]:
+            quotes.append([q, who])
+    more = rest[pos:].strip()
+    tags = []
+    for b in re.findall(r'\[([^\]]{1,60})\]', d):
+        tags += [n for n, r in TAGS if re.search(r, b)]
+    d = re.sub(r' ?\[(?:Obs|Archaic|Poetic|R\.|Rare|Colloq|Scot|Prov|Local|Low|Slang)[^\]]*\]', '', d)
+    # a lone trailing authority ("To grow dark. Thackeray.") is not a definition
+    s = {'d': d}
+    if tags: s['g'] = sorted(set(tags))
+    if quotes: s['q'] = quotes[:2]
+    more = ' '.join(x for x in (more, extra) if x)
+    if len(more) > 25: s['m'] = more[:180].rsplit(' ', 1)[0] + '…' if len(more) > 180 else more
+    return s
+
+
+def parse_webster(text):
+    out = []
+    for block in text.split('\n\n'):
+        parts = re.split(r'(?:(?<=\s)|^)\d{1,2}\. (?=[A-Z(\[])', block.strip())
+        senses = [parse_sense(p) for p in parts if len(p.strip()) > 2]
+        senses = [s for s in senses if len(s['d']) > 2]
+        if senses: out.append(senses)
+    return out
+
+
+def clean_gloss(d):
+    return re.sub(r'^\([A-Z][^)]{0,25}\) ', '', d)
+
+
+def gloss_heads(d):
+    """'Twilight; dusk; the fall of the evening.' -> twilight, dusk"""
+    d = re.sub(r'\[[^\]]*\]|\([^)]*\)', '', d)
+    for seg in re.split(r'[;,.:]| or ', d):
+        s = re.sub(r'^(?:to be|to|a|an|the|very|hence|also|in|with|being|one who) ', '', seg.strip().lower())
+        if re.fullmatch(r"[a-z'-]{3,}", s): yield s
+
+
+# ---------------------------------------------------------------- glossary
+def glossary():
+    rows = []
+    for line in open(ROOT / 'data/glossary.tsv', encoding='utf-8'):
+        if line.startswith('#') or not line.strip(): continue
+        w, pos, d, src, eq = (line.rstrip('\n').split('|') + [''] * 5)[:5]
+        a, _, books = src.partition(':')
+        rows.append(dict(w=w.strip(), pos=pos, d=d, a=a.strip(), b=books.strip(), eq=[e.strip() for e in eq.split(',') if e.strip()]))
+    return rows
+
+
+def dump(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+
+
+def shard(entries, folder, limit):
+    """Sorted entries cut into files of about `limit` characters; returns first keys."""
+    firsts, cur, size, n = [], {}, 0, 0
+    for k in sorted(entries):
+        s = len(json.dumps(entries[k], ensure_ascii=False)) + len(k) + 4
+        if cur and size + s > limit:
+            dump(OUT / folder / f'{n:03}.json', cur); n += 1; cur, size = {}, 0
+        if not cur: firsts.append(k)
+        cur[k] = entries[k]; size += s
+    dump(OUT / folder / f'{n:03}.json', cur)
+    return firsts
+
+
+def main():
+    fetch()
+    if OUT.exists(): shutil.rmtree(OUT)
+    syn, order = wordnet()
+    raw = json.load(open(CACHE / 'websters-english-dictionary/package/dictionary.json'))
+    with multiprocessing.Pool() as pool:
+        web = dict(zip(map(key, raw), pool.map(parse_webster, raw.values(), chunksize=500)))
+    moby = {}
+    for line in open(CACHE / 'moby/package/words.txt', encoding='utf-8', errors='replace'):
+        t = [key(x) for x in line.strip().split(',') if x]
+        if t: moby[t[0]] = set(t[1:])
+    gloss = {key(g['w']): g for g in glossary()}
+
+    # --- entries
+    ent = collections.defaultdict(dict)
+    for w, ids in order.items():
+        # WordNet carries tens of thousands of taxa and place names nobody writes
+        if w not in web and w not in gloss and z(w) == 0: continue
+        out = []
+        for i in ids[:14]:
+            s = syn[i]
+            r = {'p': i[0], 'd': s['d']}
+            sy = [x for x in s['words'] if key(x) != w]
+            if sy: r['s'] = sy[:8]
+            if s['ex']: r['x'] = s['ex'][0]
+            an = [x for sym, o, st in s['ptr'] if sym == '!' and
+                  key(s['words'][max(int(st[:2], 16) - 1, 0)]) == w
+                  for x in [syn[o]['words'][max(int(st[2:], 16) - 1, 0)]]]
+            if an: r['a'] = an[:4]
+            out.append(r)
+        ent[w]['n'] = out
+    for w, h in web.items():
+        if h: ent[w]['w'] = h
+    for w, g in gloss.items():
+        ent[w]['c'] = {k: g[k] for k in ('pos', 'd', 'a', 'b') if g[k]}
+    for w in list(ent):
+        ent[w]['z'] = round(z(w), 1)
+        # Moby only where the link holds in both directions: one-way links are loose
+        near = {x for x in moby.get(w, ()) if w in moby.get(x, ())}
+        have = {key(x) for r in ent[w].get('n', []) for x in r.get('s', [])}
+        near = sorted(near - have - {w}, key=lambda x: -z(x))[:18]
+        if near: ent[w]['t'] = near
+
+    # --- writer: plain word -> stranger words
+    def register(w, tags):
+        if w in gloss: return 'shelf'
+        for r in ('dialect', 'poetic', 'archaic', 'obsolete', 'rare'):
+            if r in tags: return r
+        return 'literary'
+
+    # Slurs and names of peoples stay in the dictionary but are never offered to a writer
+    slur = re.compile(r'offensive|ethnic slur|disparag|derogat|\bnegro|\brace\b|racial|a member of (?:a|an|the) .*(?:people|tribe)', re.I)
+    barred = {w for w, e in ent.items() if any(slur.search(r['d']) for r in e.get('n', []))
+              or any(slur.search(x['d']) and re.search('negro', x['d'], re.I) for h in e.get('w', []) for x in h)}
+    barred.add('turko-iranian')
+
+    def ok(w):
+        return re.fullmatch(r"[a-z][a-z'-]{2,}", w) and w in ent and w not in barred and (z(w) <= 3.0 or w in gloss)
+
+    def guess_pos(d):
+        if re.match(r'(?:Hence, |Also, )?[Tt]o [a-z]', d): return 'verb'
+        if re.match(r'(An?|The|One|Any|That which|Some) ', d): return 'noun'
+        if re.match(r'In an? |[A-Z][a-z]+ly[;,.]', d): return 'adverb'
+        return ''
+
+    def senses(w):
+        for h in web.get(w, []):
+            for s in h:
+                d = clean_gloss(s['d'])
+                yield d, guess_pos(d), s.get('g', [])
+        for r in ent[w].get('n', []): yield r['d'], POS[r['p']], []
+
+    def row(w, target):
+        """[word, register, gloss, part of speech], from the sense that names the plain word."""
+        if w in gloss:
+            return [w, 'shelf', gloss[w]['d'], gloss[w]['pos'].split(',')[0]]
+        all_ = list(senses(w))
+        d, p, g = next((s for s in all_ if re.search(rf'\b{re.escape(target)}', s[0], re.I)), all_[0])
+        if not p:
+            # vote: the word's own parts of speech, then those of the words that gloss it
+            votes = collections.Counter({x: 1.5 for x in {POS[r['p']] for r in ent[w].get('n', [])}})
+            for h in set(gloss_heads(d)):
+                kinds = {POS[r['p']] for r in ent.get(h, {}).get('n', [])}
+                for x in kinds: votes[x] += 1 / len(kinds)
+            p = votes.most_common(1)[0][0] if votes else 'adjective' if re.search(r'(y|ous|ful|al|ish|some|ate|ic|ed|ent|ant|less|ive)$', w) else 'noun'
+        return [w, register(w, g), d if len(d) <= 105 else d[:105].rsplit(' ', 1)[0] + '…', p]
+
+    score = collections.defaultdict(lambda: collections.defaultdict(float))
+    plain = lambda w: re.fullmatch(r'[a-z-]{3,}', w) and z(w) >= 3.2
+    for w, g in gloss.items():
+        for e in g['eq']: score[e][w] += 6
+    for w, hs in web.items():
+        if not ok(w): continue
+        for h in hs:
+            for n, s in enumerate(h):
+                d = clean_gloss(s['d'])
+                if re.match(r'(See|Same as|Obs|p\. p|imp|pl\.|of [A-Z])', d): continue
+                for m in set(gloss_heads(d)):
+                    if plain(m) and m != w: score[m][w] += 4 if n == 0 else 2.5
+    for w, ids in order.items():
+        if not plain(w): continue
+        for n, i in enumerate(ids[:5]):
+            s = syn[i]; wt = 4 / (1 + .5 * n)
+            for x in s['words']:
+                if x.islower() and ok(key(x)): score[w][key(x)] += wt
+            for sym, o, _ in s['ptr']:
+                if sym in ('&', '~') and n < 3:
+                    if sym == '~' and i[0] == 'n' and len([1 for q in s['ptr'] if q[0] == '~']) > 40: continue
+                    for x in syn[o]['words']:
+                        if x.islower() and ok(key(x)): score[w][key(x)] += wt * (.45 if sym == '&' else .35)
+        # Moby mixes every sense of a word, so a link from it counts only when the
+        # candidate is also linked to the word's leading WordNet synonyms.
+        core = set()
+        for i in ids[:3]:
+            core |= {key(x) for x in syn[i]['words']}
+            for sym, o, _ in syn[i]['ptr']:
+                if sym in ('&', '@'): core |= {key(x) for x in syn[o]['words']}
+        core.discard(w)
+        for x in moby.get(w, ()):
+            if ok(x) and w in moby.get(x, ()):
+                n = len(core & moby[x])
+                if n >= 2: score[w][x] += min(1.5 + .3 * n, 3)
+    stem = lambda w: re.sub(r'(ness|ing|ed|ly|es|s|y|e)$', '', w)
+    writer = {}
+    for m, c in score.items():
+        rows = []
+        for w, sc in c.items():
+            if not sc >= 1.4 or stem(w) == stem(m): continue
+            if z(w) == 0 and w not in gloss: sc *= .6          # unattested spellings sink
+            rows.append((sc * (1 + .12 * (3 - min(z(w), 3))), w))
+        rows.sort(key=lambda r: (-r[0], r[1]))
+        rows = [row(w, m) for _, w in rows[:16]]
+        if len(rows) > 1 or z(m) >= 3.5: writer[m] = rows
+
+    # --- shelves
+    def by_author(names, top=2.6, cap=500):
+        out = {}
+        for w, hs in web.items():
+            if not re.fullmatch(r"[a-z][a-z'-]{2,}", w) or not 0.9 <= z(w) <= top: continue
+            for h in hs:
+                for s in h:
+                    for q, who in s.get('q', []):
+                        # keep only quotations that really contain the word
+                        if who in names and len(q) < 200 and re.search(rf'\b{re.escape(w[:max(4, len(w) - 2)])}', q, re.I) and w not in out \
+                                and not re.match(r'(of |See |imp|Same as)', s['d']) and len(s['d']) > 11:
+                            out[w] = [w, clean_gloss(s['d'])[:220], q, who]
+        rows = sorted(out.values())
+        return rows if len(rows) <= cap else [rows[i * len(rows) // cap] for i in range(cap)]
+    cur = lambda a: [[g['w'], g['d'], g['b']] for g in sorted(gloss.values(), key=lambda g: g['w']) if g['a'] == a]
+    shelves = [
+        dict(id='mccarthy', name='Cormac McCarthy', kind='c', rows=cur('M')),
+        dict(id='faulkner', name='William Faulkner', kind='c', rows=cur('F')),
+        dict(id='old-words', name='The old small words', kind='c', rows=cur('O')),
+        dict(id='shakespeare', name='Shakespeare', kind='q', rows=by_author({'Shakespeare'})),
+        dict(id='romantics', name='The Romantic poets', kind='q',
+             rows=by_author({'Wordsworth', 'Coleridge', 'Byron', 'Keats', 'Shelley', 'Blake', 'Southey', 'Burns'}, 3.3)),
+        dict(id='milton', name='Milton', kind='q', rows=by_author({'Milton'})),
+        dict(id='chaucer-spenser', name='Chaucer and Spenser', kind='q', rows=by_author({'Chaucer', 'Spenser'})),
+    ]
+    dump(OUT / 'shelves.json', shelves)
+    idx = dict(d=shard(ent, 'd', 900_000), w=shard(writer, 'w', 900_000), n=len(ent))
+    idx['v'] = hashlib.sha1(b''.join(p.read_bytes() for p in sorted(OUT.rglob('*.json')))).hexdigest()[:10]
+    dump(OUT / 'index.json', idx)
+    print(len(ent), 'entries', len(idx['d']), 'shards;', len(writer), 'plain words', len(idx['w']), 'shards')
+    for s in shelves: print(' ', s['name'], len(s['rows']))
+
+
+if __name__ == '__main__':
+    main()

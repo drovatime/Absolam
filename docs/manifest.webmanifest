@@ -1,0 +1,2 @@
+{"name":"Absolam","short_name":"Absolam","description":"A fireside dictionary and thesaurus for difficult books.","start_url":"./","scope":"./","display":"standalone","background_color":"#24120e","theme_color":"#24120e",
+"icons":[{"src":"icons/icon-192.png","sizes":"192x192","type":"image/png"},{"src":"icons/icon-512.png","sizes":"512x512","type":"image/png"},{"src":"icons/icon-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"}]}
