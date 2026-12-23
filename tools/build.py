@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Builds docs/data from public dictionaries plus data/glossary.tsv.
 
-    pip install wordfreq
+    pip install wordfreq pyyaml
     python3 tools/build.py
 
-Sources are fetched from npm into .cache/ the first time.
+Sources are fetched from npm and GitHub into .cache/ the first time.
 Output: docs/data/{index,shelves}.json, d/NNN.json (entries), w/NNN.json (writer).
 """
 import collections, hashlib, json, multiprocessing, pathlib, re, shutil, subprocess, urllib.request
@@ -12,7 +12,7 @@ from wordfreq import zipf_frequency
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CACHE, OUT = ROOT / '.cache', ROOT / 'docs' / 'data'
-PKGS = {'websters-english-dictionary': '2.0.0', 'wordnet-db': '3.1.14', 'moby': '1.1.2'}
+PKGS = {'websters-english-dictionary': '2.0.0', 'wordnet-db': '3.1.14', 'moby': '1.1.2', 'es-kjv': '1.0.2'}
 
 
 # Public-domain novels, from the PG-19 copy of Project Gutenberg
@@ -22,6 +22,26 @@ NOVELS = {
           'Redburn': 8118, 'Typee': 1900, 'Omoo': 4045, 'Battle-Pieces': 12384},
     'J': {'Dubliners': 2814, 'A Portrait of the Artist': 4217, 'Chamber Music': 2817, 'Exiles': 55945},
 }
+
+
+# Roget's Thesaurus, 1911 edition as extended by MICRA (Project Gutenberg #22)
+ROGET = 'https://raw.githubusercontent.com/GITenberg/Roget-s-Thesaurus_22/master/22.txt'
+# Open English WordNet: the maintained successor to Princeton's WordNet
+OEWN = 'https://raw.githubusercontent.com/globalwordnet/english-wordnet/2026-edition/src/yaml'
+OEWN_FILES = ['entries-' + c for c in '0abcdefghijklmnopqrstuvwxyz'] + ['adj.all', 'adj.pert', 'adj.ppl'] + \
+    ['adv.' + x for x in 'contrast degree domain focus frequency manner spatial speaker_oriented temporal'.split()] + \
+    ['name.' + x for x in 'act animal artifact cognition communication event group location object person plant possession state time'.split()] + \
+    ['noun.' + x for x in ('Tops act animal artifact attribute body cognition communication event feeling food group location motive object '
+                           'person phenomenon plant possession process quantity relation shape state substance time').split()] + \
+    ['verb.' + x for x in ('body change cognition communication competition consumption contact creation emotion motion perception '
+                           'possession social stative weather').split()]
+
+
+def fetch_url(url, f):
+    if not f.exists():
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(urllib.request.urlopen(url, timeout=90).read())
+    return f
 
 
 def fetch_book(n):
@@ -89,6 +109,111 @@ def wordnet():
             t = line.split()
             order[key(t[0])] += [p + o for o in t[-int(t[2]):]]
     return syn, order
+
+
+# ---------------------------------------------------------------- Open English WordNet
+def read_yaml(name):
+    """One source file, kept as JSON after the first (slow) read."""
+    import yaml
+    f = CACHE / 'oewn' / f'{name}.json'
+    if not f.exists():
+        src = fetch_url(f'{OEWN}/{name}.yaml', CACHE / 'oewn' / f'{name}.yaml')
+        f.write_text(json.dumps(yaml.load(src.read_text(encoding='utf-8'), yaml.CSafeLoader), default=str))
+    return name, json.loads(f.read_text())
+
+
+def open_wordnet(pool):
+    """The same shape as wordnet(); 'an' holds antonyms by word."""
+    kind = {'s': 'a', 'e': 'n'}                          # satellite adjectives; names
+    sid = lambda x: kind.get(x[-1], x[-1]) + x[-1] + x[:-2]
+    text = lambda x: x if isinstance(x, str) else x.get('text', '') if isinstance(x, dict) else str(x)
+    syn, order, lemma = {}, collections.defaultdict(list), {}
+    files = dict(pool.map(read_yaml, OEWN_FILES, chunksize=1))
+    entries = {}
+    for name, data in files.items():
+        if name.startswith('entries-'):
+            entries.update(data); continue
+        for i, s in data.items():
+            syn[sid(i)] = dict(pos=POS[sid(i)[0]], words=[str(w) for w in s['members']], d=text(s['definition'][0]).strip(),
+                               ex=[text(x) for x in s.get('example', [])[:1]], an={},
+                               ptr=[('@', sid(x), '') for x in s.get('hypernym', [])] + [('&', sid(x), '') for x in s.get('similar', [])])
+    for i, s in list(syn.items()):
+        for sym, o, _ in list(s['ptr']):
+            if sym == '@' and o in syn: syn[o]['ptr'].append(('~', i, ''))
+    for w, e in entries.items():
+        for p in e.values():
+            for x in p['sense']: lemma[x['id']] = w
+    for w, e in entries.items():
+        for p in sorted(e, key=lambda p: 'nevasr'.find(p[0])):
+            for x in e[p]['sense']:
+                i = sid(x['synset'])
+                if i not in syn: continue
+                if i not in order[key(w)]: order[key(w)].append(i)
+                an = [lemma[a] for a in x.get('antonym', []) if a in lemma]
+                if an: syn[i]['an'].setdefault(key(w), []).extend(an)
+    return syn, order
+
+
+# ---------------------------------------------------------------- Roget 1911
+def roget():
+    """[(head number, part of speech, [paragraph as groups of words])], and the words it marks obsolete."""
+    t = fetch_url(ROGET, CACHE / 'roget.txt').read_text(encoding='latin-1').replace('\r', '')
+    t = t[re.search(r'^ +#1\.', t, re.M).start():t.index('*** END OF')]
+    t = re.sub(r'<--.*?-->', '', t, flags=re.S)
+    kinds = {'N': 'noun', 'V': 'verb', 'Adj': 'adjective', 'Adv': 'adverb'}
+    out, old = [], set()
+    for head in re.split(r'^ +#(?=\d)', t, flags=re.M)[1:]:
+        num = re.match(r'\d+[a-z]?', head)[0]
+        body = head.split('--', 1)[-1]
+        pos = 'noun'
+        for para in re.split(r'\n(?= {4,}\S)|\n\n', body):
+            para = re.sub(r'\s+', ' ', para).strip()
+            m = re.match(r'(N|V|Adj|Adv|Phr|Int|Pron|Prep|Conj)\. ', para)
+            if m: pos, para = kinds.get(m[1]), para[m.end():]
+            if not pos: continue
+            para = re.sub(r'"[^"]*"', '', para)
+            para = re.sub(r'\[(?!obs)[^\]]*\]', '~', para)            # [Lat], [Fr], glosses: skip the word they mark
+            para = re.sub(r'\[obs\d?\]', '', para)
+            para = re.sub(r'&c\.? ?(?:(?:adj|adv|v|n)\.)? ?(?:\([^)]*\))? ?(?:\d+[a-z]?)?', '', para)
+            groups = []
+            for g in re.split(r'[;:.]', para):
+                ws = []
+                for x in g.split(','):
+                    x = x.strip().lower()
+                    w = re.sub(r'^to |[|!]+$', '', x)
+                    if re.fullmatch(r"[a-z][a-z'-]{2,}", w):
+                        ws.append(w)
+                        if '|' in x: old.add(w)
+                if ws: groups.append(list(dict.fromkeys(ws)))
+            if groups: out.append((num, pos, groups))
+    return out, old
+
+
+# ---------------------------------------------------------------- King James Bible
+PARTS = [('The Law', 5), ('The histories', 17), ('Psalms and wisdom', 22), ('The prophets', 39), ('The Gospels and Acts', 44), ('The letters and Revelation', 66)]
+
+def bible():
+    """[(verse, 'Ruth 1:1', part of the Bible)] in order."""
+    t = (CACHE / 'es-kjv/package/json/verses-1769.js').read_text(encoding='utf-8')
+    out, books = [], []
+    for ref, v in json.loads(re.sub(r',\s*}', '}', t[t.index('{'):t.rindex('}') + 1])).items():
+        book = ref.rsplit(' ', 1)[0]
+        if book not in books: books.append(book)
+        part = next(n for n, last in PARTS if len(books) <= last)
+        v = re.sub(r'\s+', ' ', re.sub(r'[\[\]#]', '', v)).strip()
+        out.append((v, ref, part))
+    assert len(books) == 66, books
+    return out
+
+
+def bible_glossary():
+    rows = {}
+    for line in open(ROOT / 'data/kjv.tsv', encoding='utf-8'):
+        if line.startswith('#') or not line.strip(): continue
+        w, pos, d, eq, ref = (line.rstrip('\n').split('|') + [''])[:5]
+        eq = [e for e in eq.split(',') if e]
+        rows[w] = dict(ref=ref, w=w, pos=pos, d=d, a='K', b='', eq=[e.lstrip('=') for e in eq], same={e[1:] for e in eq if e[0] == '='})
+    return rows
 
 
 # ---------------------------------------------------------------- Webster 1913
@@ -234,11 +359,19 @@ def main():
     raw = json.load(open(CACHE / 'websters-english-dictionary/package/dictionary.json'))
     with multiprocessing.Pool() as pool:
         web = dict(zip(map(key, raw), pool.map(parse_webster, raw.values(), chunksize=500)))
+        new, new_order = open_wordnet(pool)
+    # Princeton's WordNet now only fills gaps, chiefly the names of people and places
+    syn.update(new)
+    order.update({w: ids for w, ids in new_order.items() if ids})
+    heads, roget_old = roget()
+    verses, kjv = bible(), bible_glossary()
     moby = {}
     for line in open(CACHE / 'moby/package/words.txt', encoding='utf-8', errors='replace'):
         t = [key(x) for x in line.strip().split(',') if x]
         if t: moby[t[0]] = set(t[1:])
     gloss = {key(g['w']): g for g in glossary()}
+    mine = set(gloss)
+    for w, g in kjv.items(): gloss.setdefault(w, g)
 
     # --- entries
     ent = collections.defaultdict(dict)
@@ -255,6 +388,7 @@ def main():
             an = [x for sym, o, st in s['ptr'] if sym == '!' and
                   key(s['words'][max(int(st[:2], 16) - 1, 0)]) == w
                   for x in [syn[o]['words'][max(int(st[2:], 16) - 1, 0)]]]
+            an += s.get('an', {}).get(w, [])
             if an: r['a'] = an[:4]
             out.append(r)
         ent[w]['n'] = out
@@ -262,12 +396,18 @@ def main():
         if h: ent[w]['w'] = h
     for w, g in gloss.items():
         ent[w]['c'] = {k: g[k] for k in ('pos', 'd', 'a', 'b') if g[k]}
+    beside = collections.defaultdict(collections.Counter)      # words Roget sets side by side
+    for num, pos, groups in heads:
+        for g in groups:
+            for w in g: beside[w].update(x for x in g if x != w)
     for w in list(ent):
         ent[w]['z'] = round(z(w), 1)
         # Moby only where the link holds in both directions: one-way links are loose
         near = {x for x in moby.get(w, ()) if w in moby.get(x, ())}
         have = {key(x) for r in ent[w].get('n', []) for x in r.get('s', [])}
         near = sorted(near - have - {w}, key=lambda x: -z(x))[:18]
+        kin = sorted((x for x in beside.get(w, ()) if x in ent and x not in have), key=lambda x: (-beside[w][x], -z(x)))[:14]
+        near = list(dict.fromkeys(kin + near))[:26]
         if near: ent[w]['t'] = near
 
     # --- novels: hard words with the sentence they stand in
@@ -337,21 +477,44 @@ def main():
         for w, d, q, title in rows:
             if q: ent[w].setdefault('b', []).append([q, title, a])
 
+    # --- King James: the same, verse by verse
+    where = collections.defaultdict(list)
+    for v in verses:
+        for w in set(re.findall(r"(?<![\w'-])[a-z][a-z-]{2,}(?![\w'’-])", v[0])): where[w].append(v)
+    in_bible = set(where)
+    def verse_for(w, vs):
+        got = [(abs(len(q) - 110), q, v[1], v[2]) for v in vs for q in [passage([v[0]], w)] if q]
+        return min(got)[1:] if got else None
+    bible_rows = {}
+    for w, vs in where.items():
+        if w in kjv or not 0 < z(w) <= 2.45 or re.search(r'(eth|est|edst)$', w) or w in mine and gloss[w]['a'] != 'O' or easy(w): continue
+        if w not in web and w not in ent: continue
+        d, q = meaning(w), verse_for(w, vs)
+        if d and q: bible_rows[w] = [w, d, q[0], q[2], q[1]]
+    for w, g in kjv.items():
+        form = re.compile(rf"(?<![\w-]){w}(?:s|es|d|ed|eth|est|ing)?(?![\w-])", re.I)
+        vs = [v for v in verses if v[1] == g['ref']] or where.get(w) or [v for v in verses if form.search(v[0])]
+        q = verse_for(w, vs)
+        assert q, f'{w} is not in the King James Bible'
+        in_bible.add(w)
+        bible_rows[w] = [w, g['d'], q[0], q[2], q[1]]
+    for w, d, q, part, ref in bible_rows.values(): ent[w].setdefault('b', []).append([q, ref, 'K'])
+
     # --- writer: plain word -> stranger words
     def register(w, tags):
-        if w in gloss: return 'shelf'
+        if w in gloss and gloss[w]['a'] != 'K': return 'shelf'
         for r in ('dialect', 'poetic', 'archaic', 'obsolete', 'rare'):
             if r in tags: return r
-        return 'literary'
+        return 'archaic' if w in kjv else 'obsolete' if w in roget_old else 'literary'
 
     # Slurs and names of peoples stay in the dictionary but are never offered to a writer
     slur = re.compile(r'offensive|ethnic slur|disparag|derogat|\bnegro|\brace\b|racial|a member of (?:a|an|the) .*(?:people|tribe)', re.I)
     barred = {w for w, e in ent.items() if any(slur.search(r['d']) for r in e.get('n', []))
               or any(slur.search(x['d']) and re.search('negro', x['d'], re.I) for h in e.get('w', []) for x in h)}
-    barred.add('turko-iranian')
+    barred |= {'turko-iranian', 'hottentot', 'niggard', 'niggardly', 'niggardliness', 'niggardness'}
 
     def ok(w):
-        return re.fullmatch(r"[a-z][a-z'-]{2,}", w) and w in ent and w not in barred and (z(w) <= 3.0 or w in gloss)
+        return re.fullmatch(r"[a-z][a-z'-]{2,}", w) and w in ent and w not in barred and (z(w) <= 3.0 or w in mine)
 
     def guess_pos(d):
         if re.match(r'(?:Hence, |Also, )?[Tt]o [a-z]', d): return 'verb'
@@ -368,8 +531,12 @@ def main():
 
     def row(w, target):
         """[word, register, gloss, part of speech], from the sense that names the plain word."""
-        if w in gloss:
-            return [w, 'shelf', gloss[w]['d'], gloss[w]['pos'].split(',')[0]]
+        if w in kjv and target in kjv[w]['eq']:
+            g = kjv[w]                                 # 2: already in the tense or number of the plain word
+            return [w, 'shelf' if w in mine else 'archaic', g['d'], g['pos'], 2 if target in g['same'] else 1]
+        bib = [1] if w in in_bible else []
+        if w in mine:
+            return [w, 'shelf', gloss[w]['d'], gloss[w]['pos'].split(',')[0]] + bib
         all_ = list(senses(w))
         d, p, g = next((s for s in all_ if re.search(rf'\b{re.escape(target)}', s[0], re.I)), all_[0])
         if not p:
@@ -378,13 +545,38 @@ def main():
             for h in set(gloss_heads(d)):
                 kinds = {POS[r['p']] for r in ent.get(h, {}).get('n', [])}
                 for x in kinds: votes[x] += 1 / len(kinds)
+            for x, n in roget_pos[w].items(): votes[x] += 2 * n / sum(roget_pos[w].values())
             p = votes.most_common(1)[0][0] if votes else 'adjective' if re.search(r'(y|ous|ful|al|ish|some|ate|ic|ed|ent|ant|less|ive)$', w) else 'noun'
-        return [w, register(w, g), d if len(d) <= 105 else d[:105].rsplit(' ', 1)[0] + '…', p]
+        return [w, register(w, g), d if len(d) <= 105 else d[:105].rsplit(' ', 1)[0] + '…', p] + bib
 
     score = collections.defaultdict(lambda: collections.defaultdict(float))
     plain = lambda w: re.fullmatch(r'[a-z-]{3,}', w) and z(w) >= 3.2
-    for w, g in gloss.items():
-        for e in g['eq']: score[e][w] += 6
+    for g in [*(gloss[w] for w in mine), *kjv.values()]:
+        for e in g['eq']: score[e][key(g['w'])] += 6 if g['a'] != 'K' else 5
+    roget_pos = collections.defaultdict(collections.Counter)
+    core = {}                                          # each plain word's leading synonyms
+    for w, ids in order.items():
+        if not plain(w): continue
+        c = set()
+        for n, i in enumerate(ids[:3]):
+            c |= {key(x) for x in syn[i]['words']}
+            for sym, o, _ in syn[i]['ptr']:
+                if (sym == '&' or sym == '@' and n == 0) and o in syn: c |= {key(x) for x in syn[o]['words']}
+        core[w] = c - {w}
+    # Roget: words between the same semicolons are near neighbours. The rest of the paragraph
+    # is looser, and counts only where it also touches the plain word's leading synonyms.
+    for num, pos, groups in heads:
+        pair = collections.defaultdict(float)
+        for n, g in enumerate(groups):
+            for w in g: roget_pos[w][pos] += 1
+            for m in filter(plain, g):
+                for x in g:
+                    if x != m and ok(x): pair[m, x] = max(pair[m, x], 3 / max(1, len(g) / 9))
+                for other in groups:
+                    if other is g or not core.get(m, set()) & set(other): continue
+                    for x in other:
+                        if x != m and ok(x): pair[m, x] = max(pair[m, x], 1.6)
+        for (m, x), v in pair.items(): score[m][x] += v
     for w, hs in web.items():
         if not ok(w): continue
         for h in hs:
@@ -400,32 +592,26 @@ def main():
             for x in s['words']:
                 if x.islower() and ok(key(x)): score[w][key(x)] += wt
             for sym, o, _ in s['ptr']:
-                if sym in ('&', '~') and n < 3:
+                if sym in ('&', '~') and n < 3 and o in syn:
                     if sym == '~' and i[0] == 'n' and len([1 for q in s['ptr'] if q[0] == '~']) > 40: continue
                     for x in syn[o]['words']:
                         if x.islower() and ok(key(x)): score[w][key(x)] += wt * (.45 if sym == '&' else .35)
         # Moby mixes every sense of a word, so a link from it counts only when the
         # candidate is also linked to the word's leading WordNet synonyms.
-        core = set()
-        for i in ids[:3]:
-            core |= {key(x) for x in syn[i]['words']}
-            for sym, o, _ in syn[i]['ptr']:
-                if sym in ('&', '@'): core |= {key(x) for x in syn[o]['words']}
-        core.discard(w)
         for x in moby.get(w, ()):
             if ok(x) and w in moby.get(x, ()):
-                n = len(core & moby[x])
+                n = len(core[w] & moby[x])
                 if n >= 2: score[w][x] += min(1.5 + .3 * n, 3)
     stem = lambda w: re.sub(r'(ness|ing|ed|ly|es|s|y|e)$', '', w)
     writer = {}
     for m, c in score.items():
         rows = []
         for w, sc in c.items():
-            if not sc >= 1.4 or stem(w) == stem(m): continue
+            if not sc >= 1.4 or w in barred or stem(w) == stem(m): continue
             if z(w) == 0 and w not in gloss: sc *= .6          # unattested spellings sink
             rows.append((sc * (1 + .12 * (3 - min(z(w), 3))), w))
         rows.sort(key=lambda r: (-r[0], r[1]))
-        rows = [row(w, m) for _, w in rows[:16]]
+        rows = [row(w, m) for _, w in rows[:24]]
         if len(rows) > 1 or z(m) >= 3.5: writer[m] = rows
 
     # --- shelves
@@ -448,6 +634,7 @@ def main():
         dict(id='faulkner', name='William Faulkner', kind='c', rows=cur('F')),
         dict(id='melville', name='Herman Melville', kind='q', rows=novel_rows['H']),
         dict(id='joyce', name='James Joyce', kind='q', rows=novel_rows['J']),
+        dict(id='king-james', name='The King James Bible', kind='q', rows=sorted(bible_rows.values())),
         dict(id='old-words', name='The old small words', kind='c', rows=cur('O')),
         dict(id='shakespeare', name='Shakespeare', kind='q', rows=by_author({'Shakespeare'})),
         dict(id='romantics', name='The Romantic poets', kind='q',
