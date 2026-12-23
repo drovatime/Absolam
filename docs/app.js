@@ -24,7 +24,7 @@ const toast = t => { const e = $('#toast'); e.textContent = t; e.className = 'on
 const copy = async (t, said) => { try { await navigator.clipboard.writeText(t); toast(said); } catch { toast('Copying was blocked here'); } };
 const norm = s => s.replace(/[’‘]/g, "'").replace(/\s+/g, ' ').trim().toLowerCase().replace(/^[^\p{L}\d']+|[^\p{L}\d'.]+$/gu, '');
 const POS = {n: 'noun', v: 'verb', a: 'adjective', s: 'adjective', r: 'adverb'};
-const AUTHOR = {M: 'McCarthy', F: 'Faulkner', O: 'older English'};
+const AUTHOR = {M: 'McCarthy', F: 'Faulkner', J: 'Joyce', H: 'Melville'};
 const day = (d = new Date()) => Math.floor((d - d.getTimezoneOffset() * 6e4) / 864e5);
 
 /* ---------- dictionary files ---------- */
@@ -143,7 +143,7 @@ function searchBox(value = '') {
   return el('form', {onsubmit(e) { e.preventDefault(); n++; const w = norm(input.value); if (w) { input.blur(); location.hash === toHash(w) ? route() : open(w); } }}, input, list);
 }
 function read() {
-  const rows = shelves.filter(s => s.id === 'mccarthy' || s.id === 'faulkner').flatMap(s => s.rows.map(r => [...r, s.name]));
+  const rows = shelves.filter(s => ['mccarthy', 'faulkner', 'melville', 'joyce'].includes(s.id)).flatMap(s => s.rows.map(r => [r[0], r[1], s.kind === 'c' ? r[2] : r[3], s.name]));
   const t = rows[(day() * 7919) % rows.length], recent = store.get('recent', []);
   show(el('h1', 'Absolam'), el('p.soft', 'What word stopped you?'), searchBox(),
     el('h2', 'Word for tonight'), el('ul.list', el('li', item(t[0], t[1], t[2] || `${t[3]} shelf`))),
@@ -171,14 +171,14 @@ async function word(raw) {
     if (me !== turn) return;
     view.lastChild.remove();
     return view.append(
-      parts ? el('div', el('p', 'It may be two words welded together, as McCarthy and Faulkner like to do:'), el('div.row', parts.map(p => link(p)))) : '',
+      parts ? el('div', el('p', 'It may be two words welded together, as Joyce, Faulkner and McCarthy like to do:'), el('div.row', parts.map(p => link(p)))) : '',
       like.length ? el('div', el('p', 'Or did you mean'), el('div.row', like.map(p => link(p)))) : '',
       el('p', el('a', 'Try Wiktionary', {href: 'https://en.wiktionary.org/wiki/' + encodeURIComponent(asked), target: '_blank', rel: 'noopener'}), ', which covers Spanish and slang too.'));
   }
   const {w, e} = hit;
   store.set('recent', [w, ...store.get('recent', []).filter(x => x !== w)].slice(0, 30));
   const c = e.c, s = isSaved(w);
-  const note = c && el('div.shelfnote.def', {onclick: tapWord}, el('p', c.d), el('p', c.pos, c.b ? `. Found in McCarthy’s ${c.b}`.replace('McCarthy', c.a === 'F' ? 'Faulkner' : 'McCarthy') : c.a === 'O' ? '. One of the old small words' : `. On the ${AUTHOR[c.a]} shelf as kindred vocabulary`));
+  const note = c && el('div.shelfnote.def', {onclick: tapWord}, el('p', c.d), el('p', c.pos, c.b ? `. Found in ${AUTHOR[c.a]}’s ${c.b}` : c.a === 'O' ? '. One of the old small words' : `. On the ${AUTHOR[c.a]} shelf as kindred vocabulary`));
   const syns = l => l?.length > 0 && el('div.syn', l.map(x => link(x)));
   const now = e.n && [el('h2', 'In modern use'), Object.entries(Object.groupBy ? Object.groupBy(e.n, r => POS[r.p]) : e.n.reduce((o, r) => ((o[POS[r.p]] ??= []).push(r), o), {})).map(([p, rs]) =>
     [el('h3', p), el('ol', rs.map(r => el('li', el('span.def', r.d, {onclick: tapWord}), r.x && el('blockquote', `“${r.x}”`), syns(r.s), r.a && el('div.syn', el('small', 'Opposite: '), r.a.map(x => link(x))))))])];
@@ -187,14 +187,15 @@ async function word(raw) {
     return el('li', el('span.def', {onclick: tapWord}, s.g && el('span.tag', s.g.join(', ') + '. '), s.d), to && el('div.syn', link(to.toLowerCase(), `Go to ${to.toLowerCase()}`)),
       (s.q || []).map(([q, who]) => el('blockquote.def', {onclick: tapWord}, `“${q}”`, el('cite', who))), s.m && el('div', el('small.def', s.m, {onclick: tapWord})));
   }))])];
+  const seen = e.b && [el('h2', 'In the novels'), e.b.map(([q, title, a]) => el('blockquote.def', {onclick: tapWord}, `“${q}”`, el('cite', `${AUTHOR[a]}, ${title}`)))];
   // For a seldom-met word the older dictionary usually has the sense a reader needs
   const body = e.z < 3.2 ? [old, now] : [now, old];
   show(back, el('h1.headword', w),
-    el('p.soft', (hit.asked !== w ? `You looked up “${hit.asked}.” ` : '') + `This is ${rarity(e.z)}.`),
+    el('p.soft', (hit.asked !== w ? `You looked up “${hit.asked}.” ` : '') + (/[ -]/.test(w) ? '' : `This is ${rarity(e.z)}.`)),
     el('div.row', saveBtn(w, brief(e)), 'speechSynthesis' in window && el('button', 'Say it', {type: 'button', onclick() { const u = new SpeechSynthesisUtterance(w); u.lang = 'en-US'; u.rate = .85; speechSynthesis.cancel(); speechSynthesis.speak(u); }}),
-      e.z >= 3 && el('button', 'Stranger words for this', {type: 'button', onclick() { store.set('plain', w); location.hash = '#write'; }})),
+      e.z >= 3 && !/[ -]/.test(w) && el('button', 'Stranger words for this', {type: 'button', onclick() { store.set('plain', w); location.hash = '#write'; }})),
     hit.root && el('p.soft', 'Also a form of ', el('button.bare', hit.root, {type: 'button', onclick: () => open(hit.root)}), '.'),
-    s?.book && el('p.soft', `Saved from ${s.book}.`), note, body.flat(9),
+    s?.book && el('p.soft', `Saved from ${s.book}.`), note, seen?.flat(), body.flat(9),
     e.t && [el('h2', 'Kindred words'), el('div.syn', e.t.map(x => link(x)))],
     el('p', el('small', 'Tap any word in a definition to look it up.')));
   view.focus({preventScroll: true}); scrollTo(0, 0);
@@ -202,7 +203,7 @@ async function word(raw) {
 
 /* ---------- Write ---------- */
 const REG = {shelf: 'on your shelves', archaic: 'archaic', obsolete: 'obsolete', poetic: 'poetic', dialect: 'dialect', rare: 'rare', literary: 'literary'};
-const GROUPS = {All: null, 'McCarthy and Faulkner': ['shelf'], 'Archaic and obsolete': ['archaic', 'obsolete'], Poetic: ['poetic'], 'Country and dialect': ['dialect'], 'Rare and literary': ['rare', 'literary']};
+const GROUPS = {All: null, 'From the shelves': ['shelf'], 'Archaic and obsolete': ['archaic', 'obsolete'], Poetic: ['poetic'], 'Country and dialect': ['dialect'], 'Rare and literary': ['rare', 'literary']};
 function results(rows, pick) {
   let group = 'All', pos = '';
   const kinds = [...new Set(rows.map(r => r[3]))], box = el('div');
@@ -292,6 +293,7 @@ function shelfList() {
       el('div', el('b', s.name), el('small', `${s.rows.length} words`)))),
     el('h2', 'Where the words come from'),
     el('p', 'Where a McCarthy or Faulkner word names a book, a published reader’s word list or study places it in that book. The others are kindred vocabulary, chosen to suit the shelf and not checked against the novels.'),
+    el('p', 'The Melville shelf, and Joyce’s Dubliners, Portrait, Chamber Music and Exiles, were gathered from the books themselves. A program picked out the rare words and the sentence around each, so the meaning shown is the first in the dictionary and may not be the one the author wants. Open the word to see the rest. Ulysses and Finnegans Wake words come from published word lists and studies.'),
     el('p', 'The Shakespeare, Romantic, Milton, Chaucer and Spenser shelves hold words that Webster’s 1913 dictionary illustrates with a line from those poets. The matching was done by program, so a few quotations are clipped.'),
     el('p', 'Modern meanings: WordNet 3.1, Princeton University. Older meanings: Webster’s Revised Unabridged Dictionary, 1913. Synonyms: WordNet and the Moby Thesaurus. Word frequency: wordfreq by Robyn Speer (CC BY-SA 4.0). Typefaces: IM Fell English and Alegreya.'));
 }

@@ -7,12 +7,33 @@
 Sources are fetched from npm into .cache/ the first time.
 Output: docs/data/{index,shelves}.json, d/NNN.json (entries), w/NNN.json (writer).
 """
-import collections, hashlib, json, multiprocessing, pathlib, re, shutil, subprocess
+import collections, hashlib, json, multiprocessing, pathlib, re, shutil, subprocess, urllib.request
 from wordfreq import zipf_frequency
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CACHE, OUT = ROOT / '.cache', ROOT / 'docs' / 'data'
 PKGS = {'websters-english-dictionary': '2.0.0', 'wordnet-db': '3.1.14', 'moby': '1.1.2'}
+
+
+# Public-domain novels, from the PG-19 copy of Project Gutenberg
+PG19 = 'https://storage.googleapis.com/deepmind-gutenberg'
+NOVELS = {
+    'H': {'Moby-Dick': 2701, 'The Piazza Tales': 15859, 'Pierre': 34970, 'White-Jacket': 10712,
+          'Redburn': 8118, 'Typee': 1900, 'Omoo': 4045, 'Battle-Pieces': 12384},
+    'J': {'Dubliners': 2814, 'A Portrait of the Artist': 4217, 'Chamber Music': 2817, 'Exiles': 55945},
+}
+
+
+def fetch_book(n):
+    f = CACHE / 'books' / f'{n}.txt'
+    f.parent.mkdir(parents=True, exist_ok=True)
+    for split in ('train', 'validation', 'test'):
+        if f.exists(): break
+        try:
+            f.write_bytes(urllib.request.urlopen(f'{PG19}/{split}/{n}.txt', timeout=60).read())
+        except urllib.error.HTTPError:
+            pass
+    return f.read_text(encoding='utf-8')
 
 
 def fetch():
@@ -249,6 +270,73 @@ def main():
         near = sorted(near - have - {w}, key=lambda x: -z(x))[:18]
         if near: ent[w]['t'] = near
 
+    # --- novels: hard words with the sentence they stand in
+    HIDE = re.compile(r'nigg|negro|savage|cannibal', re.I)
+    def passage(sents, w):
+        best = None
+        for t in sents:
+            if HIDE.search(t): continue
+            if len(t) > 210:
+                i = re.search(rf'\b{re.escape(w)}', t, re.I).start()
+                a, b = max(0, i - 95), min(len(t), i + 95)
+                t = ('…' + t[a:b].split(' ', 1)[1] if a else t[a:b]) if b == len(t) else (('…' + t[a:b].split(' ', 1)[1] if a else t[a:b]).rsplit(' ', 1)[0] + '…')
+                if not re.search(rf'\b{re.escape(w)}', t, re.I): continue
+            q = abs(len(t) - 120)
+            if len(t) > 35 and (best is None or q < best[0]): best = (q, t)
+        return best and best[1]
+
+    def meaning(w):
+        if w in gloss: return gloss[w]['d']
+        ds = [clean_gloss(s['d']) for h in web.get(w, []) for s in h[:1]] + [r['d'] for r in ent[w].get('n', [])[:1]]
+        ds = [d for d in ds if len(d) > 11 and not re.match(r'(See|Same as|of |imp|p\. |pl\.|Obs|Alt\.)', d)]
+        return ds[0][:220] if ds else None
+
+    def easy(w):
+        """breathlessly, leafless, unblessed: plain to anyone who knows the root."""
+        todo, seen = [w], set()
+        while todo:
+            x = todo.pop()
+            if x in seen or len(x) < 3: continue
+            seen.add(x)
+            if x != w and z(x) >= 3.1 and x in ent: return True
+            for pre in ('un', 'in', 'dis', 'over', 'out', 're', 'mis', 'fore', 'under', 'counter', 'co', 'ever'):
+                if x.startswith(pre) and len(x) > len(pre) + 3: todo.append(x[len(pre):])
+            for suf in ('ly', 'ness', 'less', 'ful', 'ed', 'ing', 'ings', 'er', 'ers', 'est', 'ish', 'like', 'es', 's', 'y', 'able', 'ment', 'ship', 'wise', 'ation', 'ively', 'ive', 'en'):
+                if x.endswith(suf) and len(x) > len(suf) + 2:
+                    b = x[:-len(suf)]
+                    todo += [b, b + 'e', b + 'le'] + ([b[:-1] + 'y'] if b[-1] == 'i' else []) + ([b[:-1]] if b[-1] == b[-2] else [])
+        # two common words side by side: teakwood, moneylender
+        return any(z(w[:i]) >= 3.4 and z(w[i:]) >= 3.4 for i in range(4, len(w) - 3))
+
+    novel_rows = {}
+    for a, books in NOVELS.items():
+        found, texts = {}, {}
+        for title, n in books.items():
+            t = re.sub(r'\s+', ' ', re.sub(r'[_*]', '', fetch_book(n)))
+            texts[title] = t.lower()
+            where = collections.defaultdict(list)
+            for s in re.split(r'(?<=[.!?;]["”\' ])\s*(?=["“A-Z-])', t):
+                for w in set(re.findall(r"(?<![\w'-])[a-z][a-z-]{3,}(?![\w'’-])", s)): where[w].append(s.strip())
+            for w, ss in where.items():
+                if w in found or not 0 < z(w) <= 2.45 and w not in gloss or w not in gloss and easy(w): continue
+                if w in gloss and gloss[w]['a'] == 'O': continue
+                if w not in web and w not in ent or w in ent and any(re.search(r'offensive|slur', r['d']) for r in ent[w].get('n', [])): continue
+                d, q = meaning(w), passage(ss, w)
+                if d and q: found[w] = [w, d, q, title]
+        for g in gloss.values():                      # a book we hold must really contain the word
+            if g['a'] == a:
+                for b in g['b'].split('; '):
+                    assert b not in texts or g['w'] in texts[b], f"{g['w']} is not in {b}"
+                found.setdefault(g['w'], [g['w'], g['d'], '', g['b']])
+        # rarest first, sharing the shelf out between the books
+        by = collections.defaultdict(list)
+        for r in found.values(): by[r[3]].append(r)
+        for rs in by.values(): rs.sort(key=lambda r: (r[0] not in gloss, z(r[0]) if z(r[0]) > .9 else 2.3, r[0]))
+        rows = [r for title, rs in by.items() for r in rs[:220 if title in ('Moby-Dick', 'Dubliners', 'A Portrait of the Artist') else 75]]
+        novel_rows[a] = sorted(rows)
+        for w, d, q, title in rows:
+            if q: ent[w].setdefault('b', []).append([q, title, a])
+
     # --- writer: plain word -> stranger words
     def register(w, tags):
         if w in gloss: return 'shelf'
@@ -358,6 +446,8 @@ def main():
     shelves = [
         dict(id='mccarthy', name='Cormac McCarthy', kind='c', rows=cur('M')),
         dict(id='faulkner', name='William Faulkner', kind='c', rows=cur('F')),
+        dict(id='melville', name='Herman Melville', kind='q', rows=novel_rows['H']),
+        dict(id='joyce', name='James Joyce', kind='q', rows=novel_rows['J']),
         dict(id='old-words', name='The old small words', kind='c', rows=cur('O')),
         dict(id='shakespeare', name='Shakespeare', kind='q', rows=by_author({'Shakespeare'})),
         dict(id='romantics', name='The Romantic poets', kind='q',
